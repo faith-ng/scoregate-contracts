@@ -155,7 +155,45 @@ def main() -> int:
             print(f"  {step.action}({step.signer}): {format_state(step.after)}")
 
     print()
-    print("=== Reset-after-mutation property ===")
+    print("=== Reset-after-mutation property (normal model) ===")
+    reset_failures = 0
+    checked_transitions = 0
+    for state in states:
+        for signer in SIGNERS:
+            before_live = state[2]
+            after = mutate_admin_set(state, signer, clear=True)
+            after_live = after[2]
+            if after_live != before_live:
+                checked_transitions += 1
+                if after[0] or after[1]:
+                    reset_failures += 1
+                    print(
+                        f"  reset failure: {format_state(state)} -> "
+                        f"MutateAdminSet({signer}) -> {format_state(after)}"
+                    )
+    print(f"normal-model signer-set-changing transitions checked: {checked_transitions}")
+    print(f"reset failures: {reset_failures}")
+    print("expected: 0 (INV-UPG-3 holds on every reachable signer-set change)")
+    if reset_failures != 0:
+        ok = False
+
+    # Explicit witness: add a signer while approvals exist and assert both
+    # accumulators are empty afterward.
+    witness_before: State = (frozenset({"S1"}), frozenset(SIGNERS), frozenset(SIGNERS))
+    witness_after = mutate_admin_set(witness_before, "S2", clear=True)
+    if witness_after[0] or witness_after[1]:
+        print(
+            "ERROR: adding a signer with existing approvals did not reset "
+            f"accumulators: {format_state(witness_after)}"
+        )
+        ok = False
+    else:
+        print(
+            "witness: adding S2 while approvals exist resets approvals and snapshot: PASS"
+        )
+
+    print()
+    print("=== Reset-after-mutation property (mutated model) ===")
     reset_failures = 0
     for state in mutated:
         for signer in SIGNERS:

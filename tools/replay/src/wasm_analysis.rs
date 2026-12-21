@@ -141,11 +141,18 @@ pub fn compute_static_memory(segments: &[(u64, u64)]) -> u64 {
 }
 
 /// Convert static memory bytes to WASM pages (64 KiB each), rounding up.
+///
+/// Divides and takes the remainder instead of adding `page_size - 1` before dividing, so a byte
+/// count near `u64::MAX` (which `compute_static_memory` can return via `saturating_add`) does not
+/// overflow the addition and panic under the workspace's release-mode overflow checks (#504).
 pub fn static_memory_pages(bytes: u64) -> u64 {
-    if bytes == 0 {
-        0
+    const PAGE_SIZE: u64 = 65536;
+    let quotient = bytes / PAGE_SIZE;
+    let remainder = bytes % PAGE_SIZE;
+    if remainder > 0 {
+        quotient.saturating_add(1)
     } else {
-        (bytes + 65535) / 65536
+        quotient
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,14 +235,26 @@ impl WasmBinaryAnalysis {
     }
 }
 
+/// Narrow a wide (i128) size delta into the report's i64 field, rejecting
+/// values that cannot be represented without wraparound.
+fn narrow_delta(delta: i128, context: &str) -> WasmAnalysisResult<i64> {
+    i64::try_from(delta).map_err(|_| WasmAnalysisError::SizeCalculationFailed {
+        reason: format!(
+            "{} delta {} bytes is outside the supported i64 report range",
+            context, delta
+        ),
+    })
+}
+
 /// Compare two WASM binaries for regressions
 pub fn compare_binaries(
     previous: WasmBinaryAnalysis,
     current: WasmBinaryAnalysis,
-) -> WasmBinaryComparison {
-    let total_difference_bytes = current.total_size as i64 - previous.total_size as i64;
+) -> WasmAnalysisResult<WasmBinaryComparison> {
+    let total_delta_wide = current.total_size as i128 - previous.total_size as i128;
+    let total_difference_bytes = narrow_delta(total_delta_wide, "total size")?;
     let total_percentage_change = if previous.total_size > 0 {
-        (total_difference_bytes as f64 / previous.total_size as f64) * 100.0
+        (total_delta_wide as f64 / previous.total_size as f64) * 100.0
     } else {
         0.0
     };
@@ -252,9 +271,10 @@ pub fn compare_binaries(
     for module in &current.modules {
         if let Some(prev_size) = module_map.get(&module.name) {
             if module.bytes > *prev_size {
-                let increase_bytes = module.bytes as i64 - *prev_size as i64;
+                let increase_wide = module.bytes as i128 - *prev_size as i128;
+                let increase_bytes = narrow_delta(increase_wide, &module.name)?;
                 let increase_percent = if *prev_size > 0 {
-                    (increase_bytes as f64 / *prev_size as f64) * 100.0
+                    (increase_wide as f64 / *prev_size as f64) * 100.0
                 } else {
                     0.0
                 };
@@ -282,16 +302,16 @@ pub fn compare_binaries(
 
     let requires_review = regressions
         .iter()
-        .any(|r| matches!(r.severity, RegressionSeverity::Moderate | RegressionSeverity::Severe));
+        .any(|r| r.severity >= RegressionSeverity::Moderate);
 
-    WasmBinaryComparison {
+    Ok(WasmBinaryComparison {
         previous,
         current,
         total_difference_bytes,
         total_percentage_change,
         regressions,
         requires_review,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -330,5 +350,38 @@ mod tests {
         let names_b: Vec<&str> = comparison_b.regressions.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names_a, names_b);
         assert_eq!(names_a, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn compare_binaries_handles_values_around_i64_max() {
+        let previous = WasmBinaryAnalysis::new(i64::MAX as u64);
+        let current = WasmBinaryAnalysis::new(i64::MAX as u64 + 1);
+        let comparison = compare_binaries(previous, current).expect("delta of 1 fits in i64");
+        assert_eq!(comparison.total_difference_bytes, 1);
+    }
+
+    #[test]
+    fn compare_binaries_rejects_delta_above_i64_max() {
+        let previous = WasmBinaryAnalysis::new(0);
+        let current = WasmBinaryAnalysis::new(i64::MAX as u64 + 1);
+        let err = compare_binaries(previous, current).expect_err("delta exceeds i64::MAX");
+        assert!(matches!(err, WasmAnalysisError::SizeCalculationFailed { .. }));
+    }
+
+    #[test]
+    fn compare_binaries_handles_large_decrease() {
+        let previous = WasmBinaryAnalysis::new(i64::MAX as u64 + 1);
+        let current = WasmBinaryAnalysis::new(0);
+        let err = compare_binaries(previous, current).expect_err("decrease below i64::MIN");
+        assert!(matches!(err, WasmAnalysisError::SizeCalculationFailed { .. }));
+    }
+
+    #[test]
+    fn compare_binaries_reports_representable_decrease() {
+        let previous = WasmBinaryAnalysis::new(1000);
+        let current = WasmBinaryAnalysis::new(400);
+        let comparison = compare_binaries(previous, current).expect("decrease fits in i64");
+        assert_eq!(comparison.total_difference_bytes, -600);
+    }
     }
 }
